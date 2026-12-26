@@ -352,106 +352,263 @@ async def interpret(msg):
  plan['veg']=plan['veg'] or raw.get('veg') is True
  return plan
 
-async def agent(uid,token,msg):
- state=loadstate(uid); t=msg.strip().lower()
- # MCP client calls are traced and executed under the requesting user's token.
- url=os.getenv('TWIGGY_MCP_URL','http://127.0.0.1:8000/mcp')
- async with streamablehttp_client(url,headers={'Authorization':'Bearer '+token}) as (read,write,_):
-  async with ClientSession(read,write) as session:
+async def agent(uid, token, msg):
+ state = loadstate(uid)
+ t = msg.strip().lower()
+ command = ' '.join(re.sub(r'[^\w\s]', '', t).split())
+ url = os.getenv('TWIGGY_MCP_URL', 'http://127.0.0.1:8000/mcp')
+
+ async with streamablehttp_client(url, headers={'Authorization': 'Bearer ' + token}) as (read, write, _):
+  async with ClientSession(read, write) as session:
    await session.initialize()
-   trace=[]
-   async def call(name,args):
-    trace.append({'tool':name,'input':args})
-    result=unpack(await session.call_tool(name,args))
-    return result
-   if t in ('yes','confirm','yes confirm','yes, confirm','place order','yes please'):
-    pending=state.get('pending')
-    if not pending: return 'There is no pending preview. What would you like to order?',trace
-    if pending.get('requires_extra_confirmation') and t!='yes, confirm high value':
-     return 'This order exceeds ₹2,000. Reply “yes, confirm high value” to approve the total.',trace
-    result=await call('place_order',{'confirmation_id':pending['confirmation_id'],'high_value_ack':bool(pending.get('requires_extra_confirmation'))})
-    state.pop('pending',None); state['order_id']=result['order_id']; savestate(uid,state)
-    return 'Order placed. Order ID: '+result['order_id'],trace
-   if t=='yes, confirm high value':
-    pending=state.get('pending')
-    if not pending or not pending.get('requires_extra_confirmation'): return 'No high-value order is awaiting confirmation.',trace
-    result=await call('place_order',{'confirmation_id':pending['confirmation_id'],'high_value_ack':True})
-    state.pop('pending',None); state['order_id']=result['order_id']; savestate(uid,state)
-    return 'Order placed. Order ID: '+result['order_id'],trace
-   command = ' '.join(re.sub(r'[^\w\s]', '', t).split())
+   trace = []
+
+   async def call(name, args):
+    trace.append({'tool': name, 'input': args})
+    return unpack(await session.call_tool(name, args))
+
+   async def create_preview():
+    pending = await call('preview_order', {})
+    state['pending'] = pending
+    savestate(uid, state)
+    items = ', '.join(f"{i['quantity']} × {i['name']}" for i in pending['items'])
+    if pending.get('requires_extra_confirmation'):
+     return (f"Order preview: {items}. Total ₹{pending['total']}. "
+             'This order exceeds ₹2,000. Reply “yes, confirm high value” to place it.')
+    return f"Order preview: {items}. Total ₹{pending['total']}. Reply “yes” to confirm your order."
+
+   # Confirmations are accepted only when a valid preview is stored.
+   if command in ('yes confirm high value', 'yes confirm highvalue'):
+    pending = state.get('pending')
+    if not pending or not pending.get('requires_extra_confirmation'):
+     return 'No high-value order is awaiting confirmation.', trace
+    result = await call('place_order', {
+     'confirmation_id': pending['confirmation_id'], 'high_value_ack': True
+    })
+    state.pop('pending', None)
+    state.pop('recommendations', None)
+    state['order_id'] = result['order_id']
+    savestate(uid, state)
+    return 'Order placed. Order ID: ' + result['order_id'], trace
+
+   if command in ('yes', 'confirm', 'yes confirm', 'yes please', 'place order'):
+    pending = state.get('pending')
+    if not pending:
+     return 'There is no pending order preview. Please add a dish and preview your order first.', trace
+    if pending.get('requires_extra_confirmation'):
+     return 'This order exceeds ₹2,000. Reply “yes, confirm high value” to approve it.', trace
+    result = await call('place_order', {
+     'confirmation_id': pending['confirmation_id'], 'high_value_ack': False
+    })
+    state.pop('pending', None)
+    state.pop('recommendations', None)
+    state['order_id'] = result['order_id']
+    savestate(uid, state)
+    return 'Order placed. Order ID: ' + result['order_id'], trace
+
    if command in ('show cart', 'show my cart', 'view cart', 'view my cart', 'my cart', 'cart', 'what is in my cart'):
     cart = await call('view_cart', {})
-    if not cart['items']: return 'Your cart is empty.', trace
-    items = '\n'.join(f"{i['quantity']} x {i['name']}" for i in cart['items'])
+    if not cart['items']:
+     return 'Your cart is empty.', trace
+    items = '\n'.join(f"{i['quantity']} × {i['name']} — ₹{i['price']} each" for i in cart['items'])
     return f"Your cart:\n{items}\nTotal: ₹{cart['total']}", trace
+
+   if command in ('preview', 'preview order', 'preview my order', 'show order preview', 'show my order preview'):
+    cart = await call('view_cart', {})
+    if not cart['items']:
+     return 'Your cart is empty. Choose a dish before previewing your order.', trace
+    return await create_preview(), trace
+
    if command in ('track order', 'track my order', 'tracking', 'status', 'order status', 'where is my order', 'where is my food'):
     oid = state.get('order_id')
     if not oid:
      with db() as c:
       row = c.execute('SELECT id FROM orders WHERE uid=? ORDER BY created DESC LIMIT 1', (uid,)).fetchone()
-     if row: oid = row['id']
-    if not oid: return 'You have no recent orders to track.', trace
+     if row:
+      oid = row['id']
+    if not oid:
+     return 'You have no recent orders to track.', trace
     result = await call('track_order', {'order_id': oid})
     return f"Order ID: {result['order_id']}\nStatus: {result['status']}\nTotal: ₹{result['total']}", trace
+
    if command in ('cancel order', 'cancel my order'):
     oid = state.get('order_id')
     if not oid:
      with db() as c:
       row = c.execute('SELECT id FROM orders WHERE uid=? ORDER BY created DESC LIMIT 1', (uid,)).fetchone()
-     if row: oid = row['id']
-    if not oid: return 'No recent order found to cancel.', trace
+     if row:
+      oid = row['id']
+    if not oid:
+     return 'No recent order found to cancel.', trace
     result = await call('cancel_order', {'order_id': oid})
     return 'Order status: ' + result['status'], trace
-   p=profile(uid); plan=await interpret(msg) if not re.search(r"\b(make it|swap|less spicy)\b",t) else parse_request(msg)
-   if re.search(r'\b(make it|swap|less spicy)\b',t):
-    cart=await call('view_cart',{})
-    if not cart['items']: return 'Which dish would you like to change?',trace
-    if len(cart['items'])!=1: return 'Which dish should I change?',trace
-    item=cart['items'][0]
+
+   # Resolve follow-up references against the most recent recommendation list.
+   ordinal_words = {
+    'first': 1, '1st': 1, 'one': 1,
+    'second': 2, '2nd': 2, 'two': 2,
+    'third': 3, '3rd': 3, 'three': 3,
+    'fourth': 4, '4th': 4, 'four': 4,
+    'fifth': 5, '5th': 5, 'five': 5,
+   }
+   selecting = bool(re.search(r'\b(add|select|choose|pick|put)\b', t) and
+                    re.search(r'\b(dish|one|option|recommendation|item|it|that)\b', t))
+   if selecting:
+    recs = state.get('recommendations', [])
+    if not recs:
+     return 'I do not have a recent dish list to select from. First ask me to find some food.', trace
+    index = None
+    m = re.search(r'\b(first|1st|one|second|2nd|two|third|3rd|three|fourth|4th|four|fifth|5th|five)\b', t)
+    if m:
+     index = ordinal_words[m.group(1)] - 1
+    else:
+     m = re.search(r'\b(?:option|number|no\.?|dish)\s*#?\s*(\d+)\b', t)
+     if m:
+      index = int(m.group(1)) - 1
+     elif len(recs) == 1 and re.search(r'\b(that|it|recommended)\b', t):
+      index = 0
+    if index is None:
+     return 'Which recommendation would you like? Please say “add the first dish”, “add the second dish”, or “add option 3”.', trace
+    if index < 0 or index >= len(recs):
+     return f"Please choose a number from 1 to {len(recs)}.", trace
+
+    p = profile(uid)
+    rec = recs[index]
+    dish = D.get(rec['dish_id'])
+    if not dish or not eligible(dish, p, state.get('recommendation_exclusions', [])):
+     return 'That recommendation is no longer eligible for your profile. Please search again.', trace
+    qty = int(state.get('recommendation_quantity', 1))
+    budget = min(int(state.get('recommendation_budget', p['budget'])), p['budget'])
+    cart = await call('view_cart', {})
+    if cart['items']:
+     return 'Your cart already has items. Please clear it before selecting a new recommendation.', trace
+    total = dish['price'] * qty
+    if total > budget and total <= 2000:
+     return f"That dish costs ₹{total}, which exceeds your budget of ₹{budget}. Please choose another option.", trace
+    await call('add_to_cart', {
+     'dish_id': dish['id'],
+     'quantity': qty,
+     'excluded_allergens': state.get('recommendation_exclusions', []),
+     'max_total': budget if total <= 2000 else None,
+    })
+    state.pop('recommendations', None)
+    state.pop('recommendation_exclusions', None)
+    state.pop('recommendation_quantity', None)
+    state.pop('recommendation_budget', None)
+    savestate(uid, state)
+    return await create_preview(), trace
+
+   p = profile(uid)
+
+   # Quantity changes and lower-spice swaps operate on the existing one-item cart.
+   if re.search(r'\b(make it|less spicy)\b', t):
+    cart = await call('view_cart', {})
+    if not cart['items']:
+     return 'Your cart is empty. Select a dish first.', trace
+    if len(cart['items']) != 1:
+     return 'Which dish in your cart should I change?', trace
+    item = cart['items'][0]
     if 'make it' in t:
-     m=re.search(r'\b(two|three|four|\d+)\b',t)
-     if not m: return 'How many would you like?',trace
-     number=m[1]; count={'two':2,'three':3,'four':4}.get(number,int(number) if number.isdigit() else 1)
-     if not 1<=count<=100: return 'Please choose a quantity between 1 and 100.',trace
-     await call('replace_cart',{'items':[{'dish_id':item['dish_id'],'quantity':count,'max_total':p['budget']}]})
-    elif 'less spicy' in t:
-     old=D[item['dish_id']]; dishes=await call('get_menu',{'restaurant_id':old['restaurant_id']})
-     if isinstance(dishes,dict): dishes=dishes.get('result',[])
-     choices=[d for d in dishes if d['spice_level']<old['spice_level'] and d['price']*item['quantity']<=p['budget']]
-     if not choices: return 'No less spicy option meets your constraints at this restaurant.',trace
-     d=sorted(choices,key=lambda d:(d['spice_level'],-d['rating']))[0]
-     await call('replace_cart',{'items':[{'dish_id':d['id'],'quantity':item['quantity'],'max_total':p['budget']}]})
-    else: return 'What would you like to replace it with?',trace
-   else:
-    if not any([plan['query'],plan['cuisine'],plan['jain'],plan['veg'],plan['min_spice'],plan['max_total']]) or t=='something nice':
-     return 'What kind of food would you like?',trace
-    budget=plan['max_total'] or p['budget']; qty=plan['quantity']; excludes=plan['excluded_allergens']
-    # Search only trusted structured fields. Descriptions are never sent to the planner.
-    filters={'city':p['city'],'max_eta':plan['max_eta'],'min_spice':plan['min_spice'],'veg':plan['veg'] or plan['jain']}
-    if plan['cuisine']: filters['cuisine']=plan['cuisine']
-    restaurants=await call('search_restaurants',{'filters':filters})
-    if isinstance(restaurants,dict): restaurants=restaurants.get('result',[])
-    candidates=[]
-    for r in restaurants:
-     dishes=await call('get_menu',{'restaurant_id':r['id']})
-     if isinstance(dishes,dict): dishes=dishes.get('result',[])
-     for d in dishes:
-      if not eligible(d,p,excludes): continue
-      if plan['jain'] and not d['jain_friendly']: continue
-      if plan['veg'] and d['veg_type']!='veg': continue
-      if plan['query'] and plan['query'] not in d['name'].lower(): continue
-      if plan['min_spice'] and d['spice_level']<plan['min_spice']: continue
-      if plan['max_eta'] and d['eta']>plan['max_eta']: continue
-      if d['price']*qty>budget and not (qty>1 and d['price']*qty>2000): continue
-      candidates.append(d)
-    if not candidates: return 'No matching dish meets your constraints. Would you like to change the request?',trace
-    candidates.sort(key=lambda d:(-d['rating'],d['price'],d['eta']))
-    cart=await call('view_cart',{})
-    if cart['items']: return 'Your cart already has items. Please clear it before starting a new order.',trace
-    d=candidates[0]; await call('add_to_cart',{'dish_id':d['id'],'quantity':qty,'excluded_allergens':excludes,'max_total':budget if d['price']*qty<=2000 else None})
-   pending=await call('preview_order',{}); state['pending']=pending; savestate(uid,state)
-   items=', '.join(str(i['quantity'])+' × '+i['name'] for i in pending['items'])
-   return f"Cart preview: {items}. Total ₹{pending['total']}. "+('This exceeds ₹2,000. Reply “yes, confirm high value” to approve.' if pending['requires_extra_confirmation'] else 'Reply yes to confirm your order.'),trace
+     m = re.search(r'\b(two|three|four|\d+)\b', t)
+     if not m:
+      return 'How many would you like?', trace
+     number = m.group(1)
+     count = {'two': 2, 'three': 3, 'four': 4}.get(number, int(number) if number.isdigit() else 1)
+     if not 1 <= count <= 100:
+      return 'Please choose a quantity between 1 and 100.', trace
+     await call('replace_cart', {'items': [
+      {'dish_id': item['dish_id'], 'quantity': count, 'max_total': p['budget']}
+     ]})
+     state.pop('pending', None)
+     savestate(uid, state)
+     return await create_preview(), trace
+    old = D[item['dish_id']]
+    dishes = await call('get_menu', {'restaurant_id': old['restaurant_id']})
+    if isinstance(dishes, dict):
+     dishes = dishes.get('result', [])
+    choices = [d for d in dishes if d['spice_level'] < old['spice_level']
+               and eligible(d, p) and d['price'] * item['quantity'] <= p['budget']]
+    if not choices:
+     return 'No less-spicy option meets your dietary and budget constraints at this restaurant.', trace
+    replacement = sorted(choices, key=lambda d: (d['spice_level'], -d['rating'], d['price']))[0]
+    await call('replace_cart', {'items': [
+     {'dish_id': replacement['id'], 'quantity': item['quantity'], 'max_total': p['budget']}
+    ]})
+    state.pop('pending', None)
+    savestate(uid, state)
+    return await create_preview(), trace
+
+   # A new food request produces a list of choices; it does not silently add one.
+   plan = await interpret(msg)
+   if not any([plan['query'], plan['cuisine'], plan['jain'], plan['veg'],
+               plan['min_spice'], plan['max_total'], plan['max_eta']]) or t == 'something nice':
+    return 'What kind of food would you like? For example: “Find spicy vegetarian food under ₹300, no peanuts.”', trace
+
+   cart = await call('view_cart', {})
+   if cart['items']:
+    return 'Your cart already has items. Please clear your cart before starting a new search.', trace
+
+   # Never relax the profile's default budget when a request gives a larger budget.
+   requested_budget = plan['max_total'] if plan['max_total'] is not None else p['budget']
+   budget = min(int(requested_budget), int(p['budget']))
+   qty = int(plan['quantity'])
+   excludes = list(set(plan['excluded_allergens']))
+   filters = {
+    'city': p['city'],
+    'max_eta': plan['max_eta'],
+    'min_spice': plan['min_spice'],
+    'veg': bool(plan['veg'] or plan['jain']),
+   }
+   if plan['cuisine']:
+    filters['cuisine'] = plan['cuisine']
+   restaurants = await call('search_restaurants', {'filters': filters})
+   if isinstance(restaurants, dict):
+    restaurants = restaurants.get('result', [])
+
+   candidates = []
+   for restaurant in restaurants:
+    dishes = await call('get_menu', {'restaurant_id': restaurant['id']})
+    if isinstance(dishes, dict):
+     dishes = dishes.get('result', [])
+    for dish in dishes:
+     if not eligible(dish, p, excludes):
+      continue
+     if plan['jain'] and not dish['jain_friendly']:
+      continue
+     if plan['veg'] and dish['veg_type'] != 'veg':
+      continue
+     if plan['query'] and plan['query'] not in dish['name'].lower():
+      continue
+     if plan['min_spice'] and dish['spice_level'] < plan['min_spice']:
+      continue
+     if plan['max_eta'] and dish['eta'] > plan['max_eta']:
+      continue
+     total = dish['price'] * qty
+     if total > budget and total <= 2000:
+      continue
+     candidates.append(dish)
+
+   if not candidates:
+    return 'No matching dish meets all your diet, allergen, budget and delivery-time requirements. Would you like to change one of the requirements?', trace
+
+   candidates.sort(key=lambda d: (-d['rating'], d['price'], d['eta']))
+   recommendations = candidates[:5]
+   state['recommendations'] = [{'dish_id': d['id']} for d in recommendations]
+   state['recommendation_exclusions'] = excludes
+   state['recommendation_quantity'] = qty
+   state['recommendation_budget'] = budget
+   state.pop('pending', None)
+   savestate(uid, state)
+
+   lines = ['Here are the matching dishes. Choose one by saying “add the first dish”, “add the second dish”, or “add option 3”:']
+   for i, dish in enumerate(recommendations, 1):
+    restaurant = R.get(dish['restaurant_id'], {})
+    restaurant_name = restaurant.get('name', 'Restaurant')
+    lines.append(
+     f"{i}. {dish['name']} — ₹{dish['price']} | {restaurant_name} | "
+     f"Rating {dish['rating']} | Spice {dish['spice_level']}/5 | ETA {dish['eta']} min"
+    )
+   return '\n'.join(lines), trace
 
 @app.post('/api/chat')
 async def chat(a:Chat,authorization:str|None=Header(default=None)):
